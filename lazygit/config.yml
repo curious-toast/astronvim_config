@@ -1,17 +1,33 @@
 customCommands:
   - key: <f1>
     context: global
-    description: Rebase current branch onto main/master
+    description: Rebase current branch on main/master, syncing the fork first when origin is a fork
     command: |
       base="$(git show-ref --verify --quiet refs/heads/main && echo main || echo master)"
-      if [ "$(gh repo view --json isFork -q .isFork 2>/dev/null)" = "true" ]; then
-        parent="$(gh repo view --json parent -q '.parent.owner.login + "/" + .parent.name')"
-        git fetch "https://github.com/$parent.git" "$base" \
-          && git push origin "FETCH_HEAD:refs/heads/$base" \
-          && git fetch origin "$base" \
-          && git rebase "origin/$base"
+      # Prefer an 'upstream' git remote. gh repo view treats upstream as the base
+      # repo, so it reports isFork=false here; using the remote directly avoids that.
+      if git remote get-url upstream >/dev/null 2>&1; then
+        git fetch upstream "$base"
       else
-        git fetch origin "$base" && git rebase "origin/$base"
+        origin_repo="$(git remote get-url origin | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')"
+        parent="$(gh repo view "$origin_repo" --json parent -q '.parent.owner.login + "/" + .parent.name' 2>/dev/null)"
+        if [ -z "$parent" ]; then
+          echo "No 'upstream' remote, and gh could not read the fork parent of $origin_repo" >&2
+          exit 1
+        fi
+        # No parent: origin is the base repo itself, so there is no fork to sync
+        if [ "$parent" = "/" ]; then
+          git fetch origin "$base" && git rebase "origin/$base"
+          exit $?
+        fi
+        git fetch "https://github.com/$parent.git" "$base"
       fi
-    loadingText: Syncing fork and rebasing onto main/master
+      # Rebase onto the fetched upstream commit, not origin/$base. Fork $base can carry a
+      # test release bump commit, and a plain push cannot rewind it. The sync is then
+      # refused, so warn and rebase anyway. This never force-pushes, so the release stays.
+      up="$(git rev-parse FETCH_HEAD)"
+      git push origin "$up:refs/heads/$base" \
+        || echo "Fork $base not synced (a test release may be on it). Rebasing on upstream anyway." >&2
+      git rebase "$up"
+    loadingText: Fetching main/master and rebasing
     output: log
